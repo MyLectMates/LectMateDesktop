@@ -1,0 +1,38 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# PyInstaller / packaging output
+build/
+dist/
+*.manifest
+
+# Local runtime data (recordings, exports, logs)
+sessions/
+*.log
+test_tone.wav
+
+# Editable installs
+*.egg-info/
+.eggs/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
+*~

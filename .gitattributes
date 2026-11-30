@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+# Source and docs stay LF on every platform
+*.py   text eol=lf
+*.ps1  text eol=crlf
+*.md   text eol=lf
+*.toml text eol=lf
+*.spec text eol=lf
+*.qss  text eol=lf
+*.json text eol=lf
+
+# Binaries
+*.png   binary
+*.ico   binary
+*.wav   binary
+*.so    binary
+*.exe   binary

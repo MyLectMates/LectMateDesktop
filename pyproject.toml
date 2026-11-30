@@ -1,0 +1,21 @@
+[project]
+name = "lectmate-desktop"
+version = "0.1.0"
+description = "PySide6 ASR and summary client for the LectMate/ClassTranslate endpoints"
+requires-python = ">=3.12"
+dependencies = [
+  "PySide6>=6.8",
+  "requests>=2.32",
+  "websockets>=13",
+  "sounddevice>=0.5",
+  "numpy>=2.0",
+  "mutagen>=1.47",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10", "pillow>=11.0"]
+
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
