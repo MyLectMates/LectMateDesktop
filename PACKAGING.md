@@ -56,6 +56,29 @@ Equivalent manual invocation from the repo root:
 .venv\Scripts\python.exe -m PyInstaller --clean --noconfirm LectMate.spec
 ```
 
+## Releases
+
+`.github/workflows/release.yml` builds and publishes the Windows x64 release on
+GitHub. It runs on a `v*` tag push or manually from the Actions tab
+(`workflow_dispatch`, input `version`, default `1.0.0`). The workflow:
+
+1. verifies the release version is `MAJOR.MINOR.PATCH` and matches
+   `[project].version` in `pyproject.toml`;
+2. builds `dist\LectMate.exe` with PyInstaller;
+3. runs the packaged `--smoke` check;
+4. publishes `LectMate-<version>-windows-x64.exe` and `SHA256SUMS.txt` as a
+   GitHub Release with generated notes. Re-running the workflow re-uploads the
+   assets with `--clobber`.
+
+Publish a new version by bumping `pyproject.toml` and pushing a matching tag:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Tags whose name does not match `pyproject.toml` fail the version gate.
+
 ## One-file behavior
 
 `LectMate.spec` passes `a.binaries`, `a.datas` and the PYZ archive directly to
