@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to publish; must match pyproject.toml (e.g. 1.0.0)"
+        description: "Version to publish; must match pyproject.toml (e.g. 1.0.1)"
         required: true
-        default: "1.0.0"
+        default: "1.0.1"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -40,6 +40,9 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install --upgrade pip -r requirements.txt -r requirements-build.txt
+
+      - name: Test
+        run: python -m pytest -q
 
       - name: Resolve release version
         id: release
@@ -72,7 +75,11 @@ jobs:
       - name: Smoke test executable
         shell: pwsh
         run: |
-          $process = Start-Process -FilePath .\dist\LectMate.exe -ArgumentList '--smoke' -PassThru -Wait
+          $process = Start-Process -FilePath .\dist\LectMate.exe -ArgumentList '--smoke' -PassThru
+          if (-not $process.WaitForExit(180000)) {
+              $process.Kill()
+              throw "Packaged executable smoke test timed out."
+          }
           if ($process.ExitCode -ne 0) {
               throw "Packaged executable smoke test failed with exit code $($process.ExitCode)."
           }
@@ -87,8 +94,10 @@ jobs:
           New-Item -ItemType Directory -Path $out -Force | Out-Null
           $name = "LectMate-$env:VERSION-windows-x64.exe"
           Copy-Item -LiteralPath 'dist\LectMate.exe' -Destination (Join-Path $out $name)
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $out 'LICENSE.txt')
           $sha = (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash.ToLower()
-          Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Value "$sha  $name" -Encoding ascii
+          $sums = Join-Path $out 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sums, "$sha  $name`n")
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -100,6 +109,7 @@ jobs:
           $assets = @(
               "dist/release/LectMate-$env:VERSION-windows-x64.exe"
               "dist/release/SHA256SUMS.txt"
+              "dist/release/LICENSE.txt"
           )
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {

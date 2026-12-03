@@ -12,7 +12,6 @@ from lectmate.api import ApiClient
 from lectmate.config import AppConfig
 from lectmate.i18n import set_language
 from lectmate.resources import application_icon, resource_path
-from lectmate.ui.main_window import MainWindow
 from lectmate.ui.widgets import LogBus
 
 _THEME_PATH = resource_path("lectmate/ui/theme.qss")
@@ -58,6 +57,11 @@ def build_window(
         log_bus = LogBus()
     if api is None:
         api = ApiClient(config, log_sink=log_bus)
+    # Import the UI (and therefore the audio backend) only after QApplication
+    # exists.  soundcard initializes COM on import; doing that first would put
+    # the GUI thread in an MTA and break Qt's OleInitialize.
+    from lectmate.ui.main_window import MainWindow
+
     window = MainWindow(config, api, log_bus, config_path=config_path)
     icon = application_icon()
     if not icon.isNull():
@@ -96,7 +100,13 @@ def main(argv: list[str] | None = None) -> int:
     window.show()
     if smoke:
         app.processEvents()
+        # The one-file bundle can start without its soundcard/cffi data and
+        # silently lose capture.  Treat a failed backend import as a smoke
+        # failure so the release workflow catches it.
+        from lectmate.audio import audio_backend_available
+
+        audio_ok = audio_backend_available()
         window.close()
         app.processEvents()
-        return 0
+        return 0 if audio_ok else 3
     return app.exec()

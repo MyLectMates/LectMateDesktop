@@ -32,7 +32,7 @@ def _core_ready() -> bool:
     try:
         from lectmate.api import ApiClient, ApiError  # noqa: F401
         from lectmate.asr import AsrConfig, LiveAsrSession  # noqa: F401
-        from lectmate.audio import AudioUnavailableError, MicrophoneRecorder  # noqa: F401
+        from lectmate.audio import AudioRecorder, AudioUnavailableError, list_audio_devices  # noqa: F401
         from lectmate.config import AppConfig  # noqa: F401
         from lectmate.models import Sentence, SummaryJob  # noqa: F401
     except Exception:
@@ -105,6 +105,9 @@ def _install_fakes() -> None:
         translate_enabled: bool = False
         send_asr_log: bool = True
         scene: str = "VOICE_MEMO"
+        audio_source: str = "mic"
+        mic_device: str = ""
+        system_device: str = ""
         time_offset_ms: int = 0
         request_timeout: float = 30.0
         poll_interval: float = 2.0
@@ -133,6 +136,7 @@ def _install_fakes() -> None:
             return Path(base) / "LectMateDesktop" / "config.json"
 
     config_mod.AppConfig = AppConfig
+    config_mod.AUDIO_SOURCES = ("mic", "system", "both")
 
     api_mod = types.ModuleType("lectmate.api")
 
@@ -181,24 +185,61 @@ def _install_fakes() -> None:
     class AudioUnavailableError(RuntimeError):
         pass
 
-    class MicrophoneRecorder:
-        def __init__(self, on_pcm, on_level=None, device=None):
+    @dataclass(frozen=True)
+    class AudioDevice:
+        id: str
+        name: str
+        loopback: bool = False
+
+    class AudioRecorder:
+        def __init__(
+            self,
+            on_pcm,
+            on_level=None,
+            *,
+            source="mic",
+            mic_device=None,
+            system_device=None,
+            sample_rate=16000,
+            block_frames=1600,
+            clock=None,
+            checkpoint_interval=2.0,
+        ):
             self.on_pcm = on_pcm
             self.on_level = on_level
+            self.source = source
+            self.mic_device = mic_device
+            self.system_device = system_device
+            self.sample_rate = sample_rate
+            self.block_frames = block_frames
+            self.checkpoint_interval = checkpoint_interval
             self._elapsed = 0
 
         def start(self, wav_path=None):
             self.wav_path = wav_path
 
+        def pause(self):
+            pass
+
+        def resume(self):
+            pass
+
         def stop(self):
             pass
+
+        close = stop
 
         @property
         def elapsed_ms(self):
             return self._elapsed
 
     audio_mod.AudioUnavailableError = AudioUnavailableError
-    audio_mod.MicrophoneRecorder = MicrophoneRecorder
+    audio_mod.AudioDevice = AudioDevice
+    audio_mod.AudioRecorder = AudioRecorder
+    audio_mod.list_audio_devices = lambda: [
+        AudioDevice("fake-mic", "Fake Microphone"),
+        AudioDevice("fake-speakers", "Fake Speakers", loopback=True),
+    ]
 
     asr_mod = types.ModuleType("lectmate.asr")
 
@@ -305,6 +346,97 @@ def _reset_language():
     set_language("en")
 
 
+_AUDIO_DEVICES = [
+    types.SimpleNamespace(id="fake-mic", name="Fake Microphone", loopback=False),
+    types.SimpleNamespace(id="fake-speakers", name="Fake Speakers", loopback=True),
+]
+
+
+@pytest.fixture(autouse=True)
+def _fake_audio_backend(monkeypatch):
+    """Never let the UI enumerate real capture/loopback endpoints."""
+    monkeypatch.setattr(live_page_module, "list_audio_devices", lambda: list(_AUDIO_DEVICES))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_config_path(tmp_path, monkeypatch):
+    """Keep config writes out of the real user profile."""
+    monkeypatch.setattr(
+        AppConfig,
+        "config_path",
+        staticmethod(lambda: tmp_path / "lectmate-config.json"),
+    )
+    yield
+
+
+class _FakeJournal:
+    """Synchronous stand-in for LiveJournal so tests avoid writer threads."""
+
+    def __init__(self, path, base):
+        self.path = Path(path)
+        self._base = dict(base)
+        self._sentences: list = []
+        self._duration_ms = int(base.get("duration_ms") or 0)
+        self._request_ids = list(base.get("request_ids") or [])
+        self._status = str(base.get("status") or "recording")
+        self._summary = None
+        self._write()
+
+    def update(
+        self,
+        sentences,
+        *,
+        duration_ms=None,
+        request_ids=None,
+        status=None,
+        summary=None,
+    ):
+        self._sentences = list(sentences)
+        if duration_ms is not None:
+            self._duration_ms = int(duration_ms)
+        if request_ids is not None:
+            self._request_ids = list(request_ids)
+        if status is not None:
+            self._status = status
+        if summary is not None:
+            self._summary = summary
+        self._write()
+
+    def _write(self) -> None:
+        payload = dict(self._base)
+        payload.update(
+            {
+                "duration_ms": self._duration_ms,
+                "request_ids": list(self._request_ids),
+                "sentences": [
+                    {
+                        "sentence": getattr(s, "sentence", ""),
+                        "type": int(getattr(s, "type", 0) or 0),
+                        "bg": int(getattr(s, "bg", 0) or 0),
+                        "ed": int(getattr(s, "ed", 0) or 0),
+                        "translate": getattr(s, "translate", None),
+                    }
+                    for s in self._sentences
+                ],
+                "status": self._status,
+            }
+        )
+        if self._summary is not None:
+            payload["summary"] = self._summary
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _synchronous_journal(monkeypatch):
+    monkeypatch.setattr(live_page_module, "LiveJournal", _FakeJournal)
+    yield
+
+
 class _FakeSession:
     """In-process stand-in that never opens a WebSocket or audio thread."""
 
@@ -361,6 +493,7 @@ class _FakeRecorder:
         self.wav_path: str | None = None
         self.stopped = False
         self.paused = False
+        self.callback_error = None
         self._elapsed = 0
 
     def start(self, wav_path=None):
@@ -446,6 +579,121 @@ def test_live_page_controls_and_defaults(app):
         page.shutdown()
 
 
+def test_live_audio_source_controls_and_device_lists(app, tmp_path):
+    config = _make_config()
+    page = LivePage(config, config_path=tmp_path / "config.json")
+    try:
+        assert [page.audio_source_combo.itemData(i) for i in range(3)] == [
+            "mic",
+            "system",
+            "both",
+        ]
+        assert page.audio_source_combo.currentData() == "mic"
+        assert page.mic_device_combo.itemData(0) == ""
+        assert page.mic_device_combo.itemText(0) == "Default microphone"
+        assert page.mic_device_combo.itemData(1) == "fake-mic"
+        assert page.mic_device_combo.count() == 2
+        assert page.system_device_combo.itemText(0) == "Default speakers"
+        assert page.system_device_combo.itemData(1) == "fake-speakers"
+        assert page.mic_device_combo.isEnabled()
+        assert not page.system_device_combo.isEnabled()
+
+        page.audio_source_combo.setCurrentIndex(page.audio_source_combo.findData("both"))
+        assert page.mic_device_combo.isEnabled()
+        assert page.system_device_combo.isEnabled()
+
+        page.mic_device_combo.setCurrentIndex(page.mic_device_combo.findData("fake-mic"))
+        page.audio_source_combo.setCurrentIndex(page.audio_source_combo.findData("system"))
+        assert not page.mic_device_combo.isEnabled()
+        assert page.mic_device_combo.currentData() == "fake-mic"
+        assert page.system_device_combo.isEnabled()
+    finally:
+        page.shutdown()
+
+
+def test_live_audio_selection_persists_and_reaches_recorder(app, tmp_path, monkeypatch):
+    config_path = tmp_path / "config.json"
+    config = _make_config()
+    page = LivePage(config, config_path=config_path)
+    captured: dict = {}
+
+    class CaptureRecorder:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(live_page_module, "AudioRecorder", CaptureRecorder)
+    try:
+        page.audio_source_combo.setCurrentIndex(page.audio_source_combo.findData("system"))
+        page.mic_device_combo.setCurrentIndex(page.mic_device_combo.findData("fake-mic"))
+        page.system_device_combo.setCurrentIndex(
+            page.system_device_combo.findData("fake-speakers")
+        )
+        app.processEvents()
+
+        assert config.audio_source == "system"
+        assert config.mic_device == "fake-mic"
+        assert config.system_device == "fake-speakers"
+        saved = json.loads(config_path.read_text(encoding="utf-8"))
+        assert saved["audio_source"] == "system"
+        assert saved["mic_device"] == "fake-mic"
+        assert saved["system_device"] == "fake-speakers"
+
+        recorder = page._default_recorder(_FakeSession(None))
+        assert isinstance(recorder, CaptureRecorder)
+        assert captured["source"] == "system"
+        assert captured["mic_device"] == "fake-mic"
+        assert captured["system_device"] == "fake-speakers"
+        assert callable(captured["on_pcm"])
+        assert callable(captured["on_level"])
+
+        captured.clear()
+        page.audio_source_combo.setCurrentIndex(page.audio_source_combo.findData("both"))
+        page._default_recorder(_FakeSession(None))
+        assert captured["source"] == "both"
+        assert json.loads(config_path.read_text(encoding="utf-8"))["audio_source"] == "both"
+    finally:
+        page.shutdown()
+
+
+def test_live_audio_unknown_saved_device_is_preserved(app, tmp_path):
+    config = _make_config()
+    config.audio_source = "system"
+    config.mic_device = "ghost-mic"
+    config.system_device = "ghost-speakers"
+    config_path = tmp_path / "config.json"
+    page = LivePage(config, config_path=config_path)
+    try:
+        assert page.audio_source_combo.currentData() == "system"
+        assert page.mic_device_combo.currentData() == "ghost-mic"
+        assert page.system_device_combo.currentData() == "ghost-speakers"
+        assert page.mic_device_combo.currentText() == "Saved device (unavailable)"
+        assert config.mic_device == "ghost-mic"
+        assert config.system_device == "ghost-speakers"
+        assert not config_path.exists(), "construction must not persist"
+    finally:
+        page.shutdown()
+
+
+def test_live_audio_enumeration_failure_preserves_saved_devices(app, monkeypatch):
+    def unavailable():
+        raise RuntimeError("no audio backend")
+
+    monkeypatch.setattr(live_page_module, "list_audio_devices", unavailable)
+    config = _make_config()
+    config.mic_device = "ghost-mic"
+    config.system_device = "ghost-speakers"
+    page = LivePage(config)
+    try:
+        assert page.mic_device_combo.count() == 2
+        assert page.system_device_combo.count() == 2
+        assert page.mic_device_combo.currentData() == "ghost-mic"
+        assert page.system_device_combo.currentData() == "ghost-speakers"
+        assert config.mic_device == "ghost-mic"
+        assert config.system_device == "ghost-speakers"
+    finally:
+        page.shutdown()
+
+
 def test_live_audio_unavailable_renders_inline_error(app, monkeypatch, tmp_path):
     monkeypatch.setattr(live_page_module, "sessions_root", lambda: tmp_path / "sessions")
     config = _make_config()
@@ -461,10 +709,51 @@ def test_live_audio_unavailable_renders_inline_error(app, monkeypatch, tmp_path)
     try:
         page.start_recording()
         assert page.error_label.isHidden() is False
-        assert "Microphone unavailable" in page.error_label.text()
+        assert "Audio source unavailable" in page.error_label.text()
         assert "Error" in page.state_badge.text()
         assert page.record_button.isEnabled()
         assert audio_states and audio_states[-1] is False
+    finally:
+        page.shutdown()
+
+
+def test_live_asr_reconnect_clears_error_banner(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(live_page_module, "sessions_root", lambda: tmp_path / "sessions")
+    page = LivePage(_make_config())
+    _use_fake_live(monkeypatch, page)
+    try:
+        page.start_recording()
+        page._on_asr_error("ASR server error 304. Reconnecting if possible.")
+        assert page.error_label.isHidden() is False
+
+        page._on_asr_state("CONNECTED")
+        assert page.error_label.isHidden() is True
+
+        page._on_asr_error("ASR server error 304. Reconnecting if possible.")
+        assert page.error_label.isHidden() is False
+        page._on_session_started("req-reconnected")
+        assert page.error_label.isHidden() is True
+    finally:
+        page.shutdown()
+
+
+def test_live_capture_error_stops_the_session(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(live_page_module, "sessions_root", lambda: tmp_path / "sessions")
+    page = LivePage(_make_config())
+    recorder = _FakeRecorder()
+    _use_fake_live(monkeypatch, page, recorder)
+    try:
+        page.start_recording()
+        assert page._state == "recording"
+        recorder.callback_error = RuntimeError("device lost")
+        page._tick_clock()
+        deadline = time.time() + 2.0
+        while page._state != "stopped" and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert page._state == "stopped"
+        assert recorder.stopped is True
+        assert "Audio capture stopped" in page.error_label.text()
     finally:
         page.shutdown()
 
@@ -954,10 +1243,10 @@ def test_log_bus_callable_sink_accepts_api_signature(app):
     assert "WARN" in lines[-1]
 
 
-def test_microphone_recorder_pause_surface():
-    from lectmate.audio import MicrophoneRecorder
+def test_audio_recorder_pause_surface():
+    from lectmate.audio import AudioRecorder
 
-    recorder = MicrophoneRecorder(lambda pcm: None)
+    recorder = AudioRecorder(lambda pcm: None)
     recorder.pause()
     recorder.resume()
     assert recorder.elapsed_ms >= 0
@@ -983,13 +1272,13 @@ def test_status_bar_exposes_indicators(app):
     config = _make_config()
     window = MainWindow(config, ApiClient(config), LogBus())
     try:
-        assert window.audio_label.text().startswith("Microphone")
+        assert window.audio_label.text().startswith("Audio")
         assert window.asr_label.text().startswith("ASR")
         assert "Clock offset" in window.offset_label.text()
         window._set_asr_state("CONNECTED")
         assert window.asr_label.text() == "ASR connected"
         window._set_audio_active(True)
-        assert window.audio_label.text() == "Microphone live"
+        assert window.audio_label.text() == "Audio live"
         window._set_request_ids(["a", "b"])
         assert "a, b" in window.requests_label.text()
     finally:
@@ -1027,7 +1316,7 @@ def test_main_window_zh_cn_navigation_and_page_titles(app):
         assert _page_title(window.settings_page) == "设置"
         assert _page_title(window.log_page) == "日志"
         assert window.message_label.text() == "就绪"
-        assert window.audio_label.text() == "麦克风 —"
+        assert window.audio_label.text() == "音频 —"
         assert "时钟偏移" in window.offset_label.text()
     finally:
         window.close()
@@ -1049,6 +1338,12 @@ def test_live_page_zh_cn_primary_controls(app):
         assert "简体中文" in language_labels and "英语" in language_labels
         scene_labels = [page.scene_combo.itemText(i) for i in range(page.scene_combo.count())]
         assert "语音备忘" in scene_labels
+        source_labels = [
+            page.audio_source_combo.itemText(i) for i in range(page.audio_source_combo.count())
+        ]
+        assert source_labels == ["麦克风", "系统音频", "麦克风 + 系统音频"]
+        assert page.mic_device_combo.itemText(0) == "默认麦克风"
+        assert page.system_device_combo.itemText(0) == "默认扬声器"
     finally:
         page.shutdown()
 

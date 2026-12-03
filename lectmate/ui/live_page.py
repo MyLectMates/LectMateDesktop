@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 
 from lectmate.api import TimeSync
 from lectmate.asr import AsrConfig, LiveAsrSession
-from lectmate.audio import AudioUnavailableError, MicrophoneRecorder
+from lectmate.audio import AudioRecorder, AudioUnavailableError, list_audio_devices
+from lectmate.config import AUDIO_SOURCES
 from lectmate.i18n import tr
 from lectmate.live_journal import LiveJournal
 from lectmate.paths import sessions_root
@@ -79,16 +80,18 @@ class LivePage(QWidget):
         *,
         log_bus: LogBus | None = None,
         history_store=None,
+        config_path: str | Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.config = config
+        self._config_path = config_path
         self.log_bus = log_bus
         self._history_store = history_store
         self._state = "idle"
         self._sentences: list = []
         self._request_ids: list[str] = []
         self._session: LiveAsrSession | None = None
-        self._recorder: MicrophoneRecorder | None = None
+        self._recorder: AudioRecorder | None = None
         self._session_dir: Path | None = None
         self._journal: LiveJournal | None = None
         self._elapsed_ms = 0
@@ -116,7 +119,7 @@ class LivePage(QWidget):
         title_box.setSpacing(2)
         title = QLabel(tr("Live transcription"))
         title.setObjectName("pageTitle")
-        subtitle = QLabel(tr("Record with a microphone and watch sentences arrive in real time."))
+        subtitle = QLabel(tr("Record from a microphone or system audio and watch sentences arrive in real time."))
         subtitle.setObjectName("muted")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
@@ -147,6 +150,14 @@ class LivePage(QWidget):
         translate_box.addLayout(translate_row)
         row.addLayout(translate_box, 1)
         controls.body.addLayout(row)
+
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(16)
+        audio_row.addLayout(self._labeled_combo(tr("Audio source"), "audio_source_combo"))
+        audio_row.addLayout(self._labeled_combo(tr("Microphone device"), "mic_device_combo"))
+        audio_row.addLayout(self._labeled_combo(tr("System audio device"), "system_device_combo"))
+        audio_row.addStretch(1)
+        controls.body.addLayout(audio_row)
         root.addWidget(controls)
 
         clock_card = Card()
@@ -205,6 +216,7 @@ class LivePage(QWidget):
         fill_combo(self.target_combo, TRANSLATE_TARGETS, getattr(self.config, "target_lang", "zh-CN"))
         self.translate_check.setChecked(bool(getattr(self.config, "translate_enabled", False)))
         self.target_combo.setEnabled(self.translate_check.isChecked())
+        self._populate_audio_controls()
 
         self.record_button.clicked.connect(self.start_recording)
         self.pause_button.clicked.connect(self.toggle_pause)
@@ -214,6 +226,9 @@ class LivePage(QWidget):
         self.summarize_button.clicked.connect(self._request_summary)
         self.translate_check.toggled.connect(self.target_combo.setEnabled)
         self.lang_combo.currentIndexChanged.connect(self._language_changed)
+        self.audio_source_combo.currentIndexChanged.connect(self._audio_source_changed)
+        self.mic_device_combo.currentIndexChanged.connect(self._audio_device_changed)
+        self.system_device_combo.currentIndexChanged.connect(self._audio_device_changed)
         self._language_changed()
 
     def _labeled_combo(self, label: str, attr: str) -> QVBoxLayout:
@@ -227,6 +242,90 @@ class LivePage(QWidget):
         box.addWidget(caption)
         box.addWidget(combo)
         return box
+
+    # ------------------------------------------------------------------
+    # Audio source selection
+    # ------------------------------------------------------------------
+    def _populate_audio_controls(self) -> None:
+        source = (getattr(self.config, "audio_source", "") or "").strip().lower()
+        if source not in AUDIO_SOURCES:
+            source = "mic"
+        self.config.audio_source = source
+        self.audio_source_combo.addItem(tr("Microphone"), "mic")
+        self.audio_source_combo.addItem(tr("System audio"), "system")
+        self.audio_source_combo.addItem(tr("Microphone + system audio"), "both")
+        index = self.audio_source_combo.findData(source)
+        self.audio_source_combo.setCurrentIndex(index if index >= 0 else 0)
+
+        try:
+            devices = list(list_audio_devices() or [])
+        except Exception:  # noqa: BLE001 - device backends may be unavailable
+            devices = []
+        microphones = [d for d in devices if not getattr(d, "loopback", False)]
+        speakers = [d for d in devices if getattr(d, "loopback", False)]
+        self._fill_device_combo(
+            self.mic_device_combo,
+            tr("Default microphone"),
+            microphones,
+            getattr(self.config, "mic_device", ""),
+        )
+        self._fill_device_combo(
+            self.system_device_combo,
+            tr("Default speakers"),
+            speakers,
+            getattr(self.config, "system_device", ""),
+        )
+        self._update_audio_device_enabled()
+
+    def _fill_device_combo(self, combo, default_label, devices, saved_id) -> None:
+        combo.addItem(default_label, "")
+        seen = {""}
+        for device in devices:
+            device_id = str(getattr(device, "id", "") or "")
+            if device_id in seen:
+                continue
+            seen.add(device_id)
+            combo.addItem(str(getattr(device, "name", "") or device_id), device_id)
+        wanted = str(saved_id or "").strip()
+        index = combo.findData(wanted) if wanted else 0
+        if index < 0:
+            # Enumeration can be temporarily empty (backend unavailable) or
+            # the endpoint can be unplugged.  Keep the saved id selectable
+            # instead of silently erasing it; the user can still pick Default.
+            combo.addItem(tr("Saved device (unavailable)"), wanted)
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
+
+    def _audio_selection(self) -> tuple[str, str, str]:
+        return (
+            self.audio_source_combo.currentData() or "mic",
+            self.mic_device_combo.currentData() or "",
+            self.system_device_combo.currentData() or "",
+        )
+
+    def _audio_source_changed(self, *_args) -> None:
+        self._update_audio_device_enabled()
+        self._persist_audio_selection()
+
+    def _audio_device_changed(self, *_args) -> None:
+        self._persist_audio_selection()
+
+    def _update_audio_device_enabled(self) -> None:
+        unlocked = self._state not in ("recording", "paused", "stopping")
+        source = self.audio_source_combo.currentData() or "mic"
+        self.audio_source_combo.setEnabled(unlocked)
+        self.mic_device_combo.setEnabled(unlocked and source in ("mic", "both"))
+        self.system_device_combo.setEnabled(unlocked and source in ("system", "both"))
+
+    def _persist_audio_selection(self) -> None:
+        source, mic_device, system_device = self._audio_selection()
+        self.config.audio_source = source
+        self.config.mic_device = mic_device
+        self.config.system_device = system_device
+        try:
+            self.config.save(self._config_path)
+        except Exception as exc:  # noqa: BLE001 - best effort, keep recording usable
+            self.status_message.emit(tr("Could not save audio settings: {error}", error=exc))
 
     def _connect_bridge(self) -> None:
         self._bridge.state.connect(self._on_asr_state)
@@ -255,8 +354,15 @@ class LivePage(QWidget):
     # ------------------------------------------------------------------
     # Factories (overridable by tests)
     # ------------------------------------------------------------------
-    def _default_recorder(self, session: LiveAsrSession) -> MicrophoneRecorder:
-        return MicrophoneRecorder(on_pcm=session.feed_pcm, on_level=self._bridge.level.emit)
+    def _default_recorder(self, session: LiveAsrSession) -> AudioRecorder:
+        source, mic_device, system_device = self._audio_selection()
+        return AudioRecorder(
+            on_pcm=session.feed_pcm,
+            on_level=self._bridge.level.emit,
+            source=source,
+            mic_device=mic_device,
+            system_device=system_device,
+        )
 
     def _session_config(self) -> AsrConfig:
         lang = self.language
@@ -282,6 +388,7 @@ class LivePage(QWidget):
         if self._state in ("recording", "paused"):
             return
         self._clear_error()
+        self._persist_audio_selection()
         self._sentences = []
         self._request_ids = []
         self.transcript.clear_rows()
@@ -333,8 +440,8 @@ class LivePage(QWidget):
             self._recorder = recorder
             recorder.start(str(wav_path))
         except AudioUnavailableError as exc:
-            self._log("error", f"microphone unavailable: {exc}")
-            self._fail_start(tr("Microphone unavailable: {error}", error=exc))
+            self._log("error", f"audio source unavailable: {exc}")
+            self._fail_start(tr("Audio source unavailable: {error}", error=exc))
             return
         except Exception as exc:  # noqa: BLE001 - surfaced to the user, not swallowed
             self._log("error", f"could not start recording: {exc}")
@@ -396,7 +503,7 @@ class LivePage(QWidget):
             try:
                 pause()
             except Exception as exc:  # noqa: BLE001
-                self._show_error(tr("Could not pause the microphone: {error}", error=exc))
+                self._show_error(tr("Could not pause the audio source: {error}", error=exc))
                 return False
         return True
 
@@ -407,7 +514,7 @@ class LivePage(QWidget):
             try:
                 resume()
             except Exception as exc:  # noqa: BLE001
-                self._show_error(tr("Could not resume the microphone: {error}", error=exc))
+                self._show_error(tr("Could not resume the audio source: {error}", error=exc))
                 return False
         return True
 
@@ -501,7 +608,7 @@ class LivePage(QWidget):
     def _stop_audio(self, *, wait_for_asr: bool = False) -> None:
         """Stop capture on the GUI thread; close ASR off-thread by default.
 
-        ``MicrophoneRecorder.stop`` finalizes the local WAV and is normally
+        ``AudioRecorder.stop`` finalizes the local WAV and is normally
         quick. ``LiveAsrSession.stop`` can wait on socket/translation joins for
         many seconds, so the Stop button must never call it synchronously.
         """
@@ -642,6 +749,13 @@ class LivePage(QWidget):
         return f"{minutes:02d}:{seconds:02d}"
 
     def _tick_clock(self) -> None:
+        if self._state in ("recording", "paused"):
+            error = getattr(self._recorder, "callback_error", None)
+            if error is not None:
+                self._log("error", f"audio capture stopped: {error}")
+                self.stop_recording()
+                self._show_error(tr("Audio capture stopped: {error}", error=error))
+                return
         if self._state == "recording":
             self._elapsed_ms = self._current_elapsed()
             self.clock_label.setText(self._format_clock(self._elapsed_ms))
@@ -669,6 +783,7 @@ class LivePage(QWidget):
         self.scene_combo.setEnabled(not active and not busy)
         self.translate_check.setEnabled(not active and not busy)
         self.target_combo.setEnabled(not active and not busy and self.translate_check.isChecked())
+        self._update_audio_device_enabled()
 
     def _language_changed(self) -> None:
         self.translate_check.setEnabled(self._state not in ("recording", "paused"))
@@ -716,6 +831,9 @@ class LivePage(QWidget):
         if label and self._state in ("recording", "paused"):
             self.state_badge.set_badge(state_label, tone)
         self.status_message.emit(tr("ASR state: {state}", state=state_label))
+        if state in ("CONNECTED", "RECORDING") and self._state in ("recording", "paused"):
+            # A successful reconnect supersedes the previous transport error.
+            self._clear_error()
         if state == "INVALID_TIME":
             self._show_error(
                 tr(
@@ -733,6 +851,7 @@ class LivePage(QWidget):
 
     def _on_session_started(self, request_id: str) -> None:
         self._log("info", f"ASR request started: {request_id}")
+        self._clear_error()
         if request_id and request_id not in self._request_ids:
             self._request_ids.append(request_id)
             self.request_ids.emit(list(self._request_ids))

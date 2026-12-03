@@ -7,14 +7,12 @@ no test touches the real Youdao endpoints.
 from __future__ import annotations
 
 import asyncio
-import ctypes
 import json
 import queue
 import socket
 import struct
 import threading
 import time
-import types
 import uuid
 from urllib.parse import parse_qs, urlparse
 
@@ -32,9 +30,14 @@ from lectmate.asr import (
     map_lang_type,
 )
 from lectmate.audio import (
+    AUDIO_SOURCES,
+    AudioDevice,
+    AudioRecorder,
     AudioUnavailableError,
-    MicrophoneRecorder,
     WavWriter,
+    default_microphone,
+    default_speaker,
+    list_audio_devices,
     wav_header,
 )
 from lectmate.translation import TranslationSession, translation_language
@@ -749,148 +752,337 @@ def test_asr_session_writes_and_backfills_wav(tmp_path):
     assert data[44:] == pcm
 
 
+class FakeRecorderContext:
+    def __init__(self, device: "FakeSoundcardDevice") -> None:
+        self.device = device
+        self.entered = False
+        self.exited = 0
+
+    def __enter__(self) -> "FakeRecorderContext":
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.exited += 1
+
+    def record(self, numframes: int):
+        return self.device.next_block(numframes)
+
+
+class FakeSoundcardDevice:
+    def __init__(
+        self,
+        device_id: str,
+        name: str,
+        values: tuple[float, ...] = (0.0,),
+        *,
+        loopback: bool = False,
+        barrier: threading.Barrier | None = None,
+    ) -> None:
+        self.id = device_id
+        self.name = name
+        self.values = list(values)
+        self.isloopback = loopback
+        self.barrier = barrier
+        self.recorder_calls: list[dict] = []
+        self.contexts: list[FakeRecorderContext] = []
+        self.records = 0
+
+    def recorder(self, **kwargs):
+        self.recorder_calls.append(dict(kwargs))
+        context = FakeRecorderContext(self)
+        self.contexts.append(context)
+        return context
+
+    def next_block(self, numframes: int):
+        if self.barrier is not None:
+            try:
+                self.barrier.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+        time.sleep(0.001)
+        self.records += 1
+        return [[self.values[index % len(self.values)]] for index in range(numframes)]
+
+
+class FakeSoundcard:
+    def __init__(
+        self,
+        mics: list[FakeSoundcardDevice] | None = None,
+        speaker: FakeSoundcardDevice | None = None,
+    ) -> None:
+        self.mics = list(mics or [])
+        self.speaker = speaker
+        self.get_microphone_calls: list[tuple[str, bool]] = []
+        self.default_microphone_calls = 0
+        self.default_speaker_calls = 0
+
+    def default_microphone(self):
+        self.default_microphone_calls += 1
+        return self.mics[0] if self.mics else None
+
+    def default_speaker(self):
+        self.default_speaker_calls += 1
+        return self.speaker
+
+    def all_microphones(self, include_loopback: bool = False):
+        devices = list(self.mics)
+        if include_loopback and self.speaker is not None:
+            devices.append(self.speaker)
+        return devices
+
+    def get_microphone(self, id: str, include_loopback: bool = False):
+        self.get_microphone_calls.append((str(id), bool(include_loopback)))
+        for device in self.all_microphones(include_loopback=True):
+            if str(device.id) == str(id) or str(device.name) == str(id):
+                return device
+        raise RuntimeError(f"no audio endpoint matched {id!r}")
+
+
+def test_audio_device_listing_and_defaults(monkeypatch):
+    mic = FakeSoundcardDevice("mic-1", "Microphone", loopback=False)
+    speaker = FakeSoundcardDevice("spk-1", "Speaker", loopback=True)
+    monkeypatch.setattr(audio_module, "soundcard", FakeSoundcard([mic], speaker))
+
+    assert list_audio_devices() == [
+        AudioDevice("mic-1", "Microphone", False),
+        AudioDevice("spk-1", "Speaker", True),
+    ]
+    assert default_microphone() == AudioDevice("mic-1", "Microphone", False)
+    assert default_speaker() == AudioDevice("spk-1", "Speaker", True)
+
+    monkeypatch.setattr(audio_module, "soundcard", None)
+    assert list_audio_devices() == []
+    assert default_microphone() is None
+    assert default_speaker() is None
+
+
 def test_recorder_streams_pcm_level_and_wav(monkeypatch, tmp_path):
     received: list[bytes] = []
     levels: list[float] = []
-    opened: dict = {}
-
-    class FakeRawInputStream:
-        def __init__(self, **kwargs) -> None:
-            opened.update(kwargs)
-            self.active = False
-
-        def start(self) -> None:
-            self.active = True
-            callback = opened["callback"]
-            values = [1000] * 160
-            buf = (ctypes.c_int16 * 160)(*values)
-            callback(buf, 160, None, None)
-
-        def stop(self) -> None:
-            self.active = False
-
-        def close(self) -> None:
-            self.active = False
-
-    monkeypatch.setattr(
-        audio_module,
-        "sounddevice",
-        types.SimpleNamespace(RawInputStream=FakeRawInputStream),
+    device = FakeSoundcardDevice(
+        "mic-1", "Microphone", values=(0.5, -0.5, 1.0, -1.0)
     )
+    backend = FakeSoundcard([device])
+    monkeypatch.setattr(audio_module, "soundcard", backend)
 
-    recorder = MicrophoneRecorder(received.append, levels.append, device=3)
+    recorder = AudioRecorder(
+        received.append,
+        levels.append,
+        source="mic",
+        mic_device="mic-1",
+        block_frames=4,
+    )
     path = tmp_path / "mic.wav"
     recorder.start(str(path))
     try:
-        assert opened["samplerate"] == 16_000
-        assert opened["channels"] == 1
-        assert opened["dtype"] == "int16"
-        assert opened["device"] == 3
-        assert len(received) == 1
-        assert len(received[0]) == 320
-        assert received[0] == struct.pack("<160h", *([1000] * 160))
-        assert len(levels) == 1 and 0.0 < levels[0] <= 1.0
+        wait_until(lambda: bool(received))
         assert recorder.is_running
+        assert device.recorder_calls[0] == {
+            "samplerate": 16_000,
+            "channels": 1,
+            "blocksize": 4,
+        }
+        assert backend.get_microphone_calls == [("mic-1", False)]
+        assert received[0] == struct.pack("<4h", 16384, -16384, 32767, -32768)
+        assert levels and 0.0 < levels[0] <= 1.0
     finally:
         recorder.stop()
 
     assert not recorder.is_running
+    assert recorder.callback_error is None
     data = path.read_bytes()
     fields = struct.unpack("<4sI4s4sIHHIIHH4sI", data[:44])
-    assert fields[12] == 320
-    assert data[44:] == received[0]
+    assert fields[12] == len(data) - 44
+    assert data[44:] == b"".join(received)
+
+
+def test_recorder_system_uses_loopback_endpoint(monkeypatch):
+    speaker = FakeSoundcardDevice(
+        "spk-1", "Speaker", values=(0.25,), loopback=True
+    )
+    backend = FakeSoundcard([], speaker)
+    monkeypatch.setattr(audio_module, "soundcard", backend)
+
+    received: list[bytes] = []
+    recorder = AudioRecorder(
+        received.append,
+        source="system",
+        system_device="spk-1",
+        block_frames=2,
+    )
+    recorder.start()
+    try:
+        wait_until(lambda: bool(received))
+    finally:
+        recorder.stop()
+    assert backend.get_microphone_calls == [("spk-1", True)]
+    assert received[0] == struct.pack("<2h", 8192, 8192)
+
+    # No explicit selection: the default speaker's loopback is used.
+    default_speaker_device = FakeSoundcardDevice(
+        "spk-2", "Speaker 2", values=(0.0,), loopback=True
+    )
+    default_backend = FakeSoundcard([], default_speaker_device)
+    monkeypatch.setattr(audio_module, "soundcard", default_backend)
+    recorder = AudioRecorder(lambda pcm: None, source="system", block_frames=2)
+    recorder.start()
+    try:
+        wait_until(lambda: default_speaker_device.records > 0)
+    finally:
+        recorder.stop()
+    assert default_backend.default_speaker_calls == 1
+    assert default_backend.get_microphone_calls == [("spk-2", True)]
+
+
+def test_recorder_both_sources_mix_and_clip(monkeypatch):
+    barrier = threading.Barrier(2)
+    mic = FakeSoundcardDevice(
+        "mic-1", "Microphone", values=(0.9,), barrier=barrier
+    )
+    loopback = FakeSoundcardDevice(
+        "spk-1", "Speaker", values=(0.9,), loopback=True, barrier=barrier
+    )
+    backend = FakeSoundcard([mic], loopback)
+    monkeypatch.setattr(audio_module, "soundcard", backend)
+
+    received: list[bytes] = []
+    recorder = AudioRecorder(
+        received.append,
+        source="both",
+        mic_device="mic-1",
+        system_device="spk-1",
+        block_frames=2,
+    )
+    clipped = struct.pack("<2h", 32767, 32767)
+    recorder.start()
+    try:
+        wait_until(lambda: any(block == clipped for block in received), timeout=2.0)
+    finally:
+        recorder.stop()
+
+    assert backend.get_microphone_calls == [("mic-1", False), ("spk-1", True)]
+    assert all(len(block) == 4 for block in received)
+    assert clipped in received
+    assert recorder.callback_error is None
 
 
 def test_recorder_without_input_device_raises_actionable_error(monkeypatch):
-    class NoDeviceStream:
-        def __init__(self, **kwargs) -> None:
-            raise RuntimeError("PortAudio error: No input device")
-
-    monkeypatch.setattr(
-        audio_module,
-        "sounddevice",
-        types.SimpleNamespace(RawInputStream=NoDeviceStream),
-    )
-
-    recorder = MicrophoneRecorder(lambda pcm: None)
+    monkeypatch.setattr(audio_module, "soundcard", None)
+    recorder = AudioRecorder(lambda pcm: None)
     with pytest.raises(AudioUnavailableError) as excinfo:
         recorder.start()
     text = str(excinfo.value).lower()
-    assert "microphone" in text or "input" in text
-    assert "settings" in text or "connect" in text
+    assert "soundcard" in text
+    assert "install" in text
+    assert "audio device" in text
+    assert not recorder.is_running
+    assert recorder.elapsed_ms == 0
+
+    monkeypatch.setattr(audio_module, "soundcard", FakeSoundcard([]))
+    recorder = AudioRecorder(lambda pcm: None)
+    with pytest.raises(AudioUnavailableError) as excinfo:
+        recorder.start()
+    text = str(excinfo.value).lower()
+    assert "audio" in text and "soundcard" in text
     assert not recorder.is_running
 
 
 def test_recorder_pause_resume_freezes_elapsed_and_appends(monkeypatch, tmp_path):
     received: list[bytes] = []
-    opened: dict = {}
-    state = {"starts": 0, "stops": 0, "closes": 0}
-
-    class FakeRawInputStream:
-        def __init__(self, **kwargs) -> None:
-            opened.update(kwargs)
-            self.active = False
-
-        def start(self) -> None:
-            state["starts"] += 1
-            self.active = True
-            values = [500] * 160
-            buf = (ctypes.c_int16 * 160)(*values)
-            opened["callback"](buf, 160, None, None)
-
-        def stop(self) -> None:
-            state["stops"] += 1
-            self.active = False
-
-        def close(self) -> None:
-            state["closes"] += 1
-            self.active = False
-
-    monkeypatch.setattr(
-        audio_module,
-        "sounddevice",
-        types.SimpleNamespace(RawInputStream=FakeRawInputStream),
-    )
+    device = FakeSoundcardDevice("mic-1", "Microphone", values=(0.5,))
+    backend = FakeSoundcard([device])
+    monkeypatch.setattr(audio_module, "soundcard", backend)
 
     clock = FakeClock(0.0)
-    recorder = MicrophoneRecorder(received.append, clock=clock)
+    recorder = AudioRecorder(received.append, clock=clock, block_frames=2)
     path = tmp_path / "paused.wav"
     recorder.start(str(path))
     try:
-        assert len(received) == 1
+        wait_until(lambda: bool(received))
         clock.set(1.0)
         recorder.pause()
         assert recorder.is_paused
         assert not recorder.is_running
         assert recorder.elapsed_ms == 1000
 
-        # A late frame after pause must not reach the WAV or callbacks.
-        buf = (ctypes.c_int16 * 160)(*([500] * 160))
-        opened["callback"](buf, 160, None, None)
-        assert len(received) == 1
+        paused_count = len(received)
+        time.sleep(0.05)
+        assert len(received) == paused_count  # dropped, not emitted
+        assert recorder.elapsed_ms == 1000
 
         clock.set(5.0)
         recorder.resume()
         assert recorder.is_running
         assert not recorder.is_paused
         assert recorder.elapsed_ms == 1000  # paused span excluded
-        assert len(received) == 2
+        wait_until(lambda: len(received) > paused_count, timeout=2.0)
 
         clock.set(6.0)
     finally:
         recorder.stop()
 
     assert recorder.elapsed_ms == 2000  # 1 s before pause + 1 s after resume
-    assert state == {"starts": 2, "stops": 2, "closes": 1}
     data = path.read_bytes()
     fields = struct.unpack("<4sI4s4sIHHIIHH4sI", data[:44])
-    assert fields[12] == 640  # both frames appended to one file
-    assert data[44:] == received[0] + received[1]
+    assert fields[12] == len(data) - 44
+    assert data[44:] == b"".join(received)
+    assert len(device.contexts) == 1 and device.contexts[0].exited == 1
+
+    # Stopping again is idempotent and must not touch the finished WAV.
+    recorder.stop()
+    assert path.read_bytes() == data
+    assert device.contexts[0].exited == 1
+
+
+def test_pcm_conversion_drops_non_finite_samples():
+    pcm = audio_module._float_frames_to_pcm(
+        [[float("nan")], [float("inf")], [-float("inf")], [0.5]], 4
+    )
+    assert pcm == struct.pack("<4h", 0, 0, 0, 16384)
+
+
+def test_mix_pcm_zero_pads_a_short_block():
+    first = struct.pack("<2h", 1000, 2000)
+    second = struct.pack("<h", 500)
+
+    mixed = audio_module._mix_pcm(first, second)
+
+    assert mixed == struct.pack("<2h", 1500, 2000)
+
+
+def test_recorder_start_failure_closes_streams_and_removes_empty_wav(
+    monkeypatch, tmp_path
+):
+    class BrokenDevice(FakeSoundcardDevice):
+        def recorder(self, **kwargs):
+            raise RuntimeError("loopback open failed")
+
+    mic = FakeSoundcardDevice("mic-1", "Microphone")
+    speaker = BrokenDevice("spk-1", "Speaker", loopback=True)
+    backend = FakeSoundcard([mic], speaker)
+    monkeypatch.setattr(audio_module, "soundcard", backend)
+
+    path = tmp_path / "failed.wav"
+    recorder = AudioRecorder(lambda pcm: None, source="both")
+    with pytest.raises(AudioUnavailableError):
+        recorder.start(str(path))
+
+    assert not recorder.is_running
+    assert recorder.elapsed_ms == 0
+    assert len(mic.contexts) == 1 and mic.contexts[0].exited == 1
+    assert not path.exists()
 
 
 def test_recorder_start_failure_keeps_elapsed_at_zero(monkeypatch):
-    recorder = MicrophoneRecorder(lambda pcm: None)
+    with pytest.raises(ValueError):
+        AudioRecorder(lambda pcm: None, source="line-in")
+    with pytest.raises(ValueError):
+        AudioRecorder(lambda pcm: None, sample_rate=8_000)
+
+    recorder = AudioRecorder(lambda pcm: None)
     assert recorder.elapsed_ms == 0
+    assert AUDIO_SOURCES == ("mic", "system", "both")
 
 
 # ----------------------------------------------------------------------
@@ -969,7 +1161,11 @@ class TranslateServer:
                 except TimeoutError:
                     continue
         except Exception:
-            self.close_code = conn.close_code
+            # websockets 13.x exposes the close code on the protocol, not on
+            # the sync ServerConnection wrapper.
+            self.close_code = getattr(
+                getattr(conn, "protocol", None), "close_code", None
+            )
         finally:
             self.closed.set()
             try:

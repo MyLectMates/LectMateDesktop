@@ -47,6 +47,8 @@ SCENES = (
     "PODCAST",
 )
 
+AUDIO_SOURCES = ("mic", "system", "both")
+
 
 def _new_imei() -> str:
     return str(uuid.uuid4())
@@ -130,6 +132,9 @@ class AppConfig:
     translate_enabled: bool = False
     send_asr_log: bool = True
     scene: str = "VOICE_MEMO"
+    audio_source: str = "mic"
+    mic_device: str = ""
+    system_device: str = ""
     ui_language: str = "zh_CN"
     time_offset_ms: int = 0
     request_timeout: float = 30.0
@@ -208,6 +213,12 @@ class AppConfig:
         if self.scene not in SCENES:
             self.scene = "VOICE_MEMO"
 
+        self.audio_source = (self.audio_source or "").strip().lower()
+        if self.audio_source not in AUDIO_SOURCES:
+            self.audio_source = "mic"
+        self.mic_device = (self.mic_device or "").strip()
+        self.system_device = (self.system_device or "").strip()
+
         self.ui_language = (self.ui_language or "").strip() or "zh_CN"
         if self.ui_language not in ("en", "zh_CN"):
             self.ui_language = "zh_CN"
@@ -219,6 +230,9 @@ class AppConfig:
 
     def save(self, path: str | os.PathLike[str] | None = None) -> Path:
         """Write the config atomically and return the file path."""
+        # Directly constructed configs (tests, --lang, UI edits) must not
+        # persist values that load() would immediately repair.
+        self._normalise()
         target = Path(path) if path is not None else self.config_path()
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)

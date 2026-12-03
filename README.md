@@ -3,7 +3,7 @@
 PySide6 desktop client for the reverse-engineered LectMate/ClassTranslate ASR and summary APIs.
 It implements every endpoint that the live services accept (verified 2026-11-30):
 
-- live microphone ASR WebSocket, with optional live translation WebSocket
+- live ASR WebSocket from the microphone, the system audio output (loopback), or both mixed
 - file transcription: prepare → upload → merge → get_progress → get_result
 - AI summary: process → status polling
 - keyword extraction (`/interds/summarize`)
@@ -17,7 +17,7 @@ evidence and documented server quirks are in
 
 ## Run
 
-Requires Python 3.12+ and a working microphone.
+Requires Python 3.12+ and a Windows audio endpoint (microphone and/or speaker loopback).
 
 ```powershell
 cd D:/AWS/LectMate/LectMateDesktop
@@ -28,7 +28,8 @@ py -3.12 -m venv .venv
 
 The first launch creates `%APPDATA%\LectMateDesktop\config.json` with a generated `imei`.
 All endpoints, languages, scene label, keyfrom/model, ASR-log toggle, timeout and poll interval
-are editable in **Settings**. The default UI language is **简体中文**; choose **English** in
+are editable in **Settings**; the audio source (microphone / system output / both) and its devices
+are chosen on the **Live** page. The default UI language is **简体中文**; choose **English** in
 Settings (restart required) or launch with `--lang en`. Settings also has buttons that create and
 open the config and sessions folders.
 
@@ -37,7 +38,7 @@ open the config and sessions folders.
 | Page | What it does |
 |---|---|
 | **History** | Default page. Saved recordings/imports, search, play, summarize, rename, open folder, delete. Shows in-progress recordings/imports. |
-| **Live** | Records the default microphone at 16 kHz/mono/PCM16, streams to ASR, shows final and partial sentences, optional translation, pause/resume, WAV + `transcript.json` export. Stop enables **Summarize session**. |
+| **Live** | Records the source chosen here — microphone, system output loopback, or both mixed — at 16 kHz/mono/PCM16, streams to ASR, shows final and partial sentences, optional translation, pause/resume, WAV + `transcript.json` export. Stop enables **Summarize session**. |
 | **Files** | Drag/drop or choose audio, per-file language, duration guard, staged upload/processing progress, sentence table, retry, summary handoff. |
 | **Summary** | Source from history, the live session, a completed file, or pasted text; target language; SENTENCE/TRANSLATE mode; title, key points, sub-points, conclusion; Markdown/JSON copy; keyword chips. Summaries generated from history are saved back to `meta.json`. |
 | **Settings** | Base URLs, UI language, language/scene defaults, keyfrom/model/imei, request timeout, poll interval, ASR-log toggle, clock offset + resync, open config/sessions folders. |
@@ -103,7 +104,7 @@ back into that item's `meta.json`.
 
 ## Streaming persistence
 
-- `WavWriter.checkpoint()` rewrites the RIFF/data lengths every 2 seconds; `MicrophoneRecorder`
+- `WavWriter.checkpoint()` rewrites the RIFF/data lengths every 2 seconds; `AudioRecorder`
   runs it on a daemon thread.
 - `LiveJournal` debounces sentence snapshots (1 s) and atomically replaces `transcript.json`.
 - `HistoryStore.begin_live` creates `meta.json(status=recording)` at recording start.
@@ -115,8 +116,8 @@ See `references/12-history-and-streaming.md` for the full design.
 
 ## Single-file build
 
-PyInstaller bundles the interpreter, Qt, PortAudio/sounddevice, websockets, requests and certifi
-into one windowed executable. Python is not required on the target machine.
+PyInstaller bundles the interpreter, Qt, soundcard (with its cffi backend), websockets,
+requests and certifi into one windowed executable. Python is not required on the target machine.
 
 ```powershell
 cd D:/AWS/LectMate/LectMateDesktop
@@ -124,7 +125,7 @@ cd D:/AWS/LectMate/LectMateDesktop
 powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Output: `dist/LectMate.exe` (about 73 MB). See [PACKAGING.md](PACKAGING.md) for icon regeneration,
+Output: `dist/LectMate.exe` (about 80 MB). See [PACKAGING.md](PACKAGING.md) for icon regeneration,
 the one-file layout, bundled data paths, and smoke-test commands.
 
 ## Tests
@@ -132,7 +133,7 @@ the one-file layout, bundled data paths, and smoke-test commands.
 ```powershell
 cd D:/AWS/LectMate/LectMateDesktop
 .venv\Scripts\python.exe -m pytest -q
-QT_QPA_PLATFORM=offscreen .venv\Scripts\python.exe -m pytest tests/test_ui_smoke.py -q
+$env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python.exe -m pytest tests/test_ui_smoke.py -q
 ```
 
 Tests cover: native-derived signature vectors, HTTP form/multipart shape, signing and `206`
@@ -160,7 +161,8 @@ Live probe (hits real services; not part of pytest):
 - The services are unofficial and can change without notice.
 - Signing constants (`appKey`, `keyId`, keys) are tied to `classtranslate 2.4.2`; changing them
   requires new native analysis.
-- The client uses the system default microphone; no device picker yet.
+- Live capture uses WASAPI through `soundcard`; "system" loopback records the default output
+  device (or the one selected on the Live page), not per-application streams.
 - UI language changes take effect after restart; default is Simplified Chinese.
 - Playback uses the Windows QtMultimedia backend; WAV/MP3 are the best-tested containers.
 - Duration metadata for non-WAV files uses `mutagen`; unsupported containers skip the guard.

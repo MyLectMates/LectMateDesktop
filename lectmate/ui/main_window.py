@@ -54,7 +54,10 @@ class MainWindow(QMainWindow):
 
         self.history_page = HistoryPage(self.history_store, log_bus=log_bus)
         self.live_page = LivePage(
-            config, log_bus=log_bus, history_store=self.history_store
+            config,
+            log_bus=log_bus,
+            history_store=self.history_store,
+            config_path=config_path,
         )
         self.files_page = FilesPage(
             api, config, history_store=self.history_store
@@ -157,7 +160,7 @@ class MainWindow(QMainWindow):
         bar.addPermanentWidget(self._spacer())
 
         self.audio_dot = Dot()
-        self.audio_label = QLabel(tr("Microphone —"))
+        self.audio_label = QLabel(tr("Audio —"))
         bar.addPermanentWidget(self.audio_dot)
         bar.addPermanentWidget(self.audio_label)
         bar.addPermanentWidget(self._spacer())
@@ -260,7 +263,7 @@ class MainWindow(QMainWindow):
 
     def _set_audio_active(self, active: bool) -> None:
         self.audio_dot.set_status("ok" if active else "idle")
-        self.audio_label.setText(tr("Microphone live") if active else tr("Microphone —"))
+        self.audio_label.setText(tr("Audio live") if active else tr("Audio —"))
 
     def _set_request_ids(self, ids: list) -> None:
         if ids:

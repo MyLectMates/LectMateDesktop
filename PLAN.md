@@ -28,7 +28,7 @@ LectMateDesktop/
     signer.py        # sign_zhiyun / sign_translate
     models.py        # Sentence, Summary, SummaryJob, FileJob, AsrEvent
     api.py           # TimeSync, ApiClient (all HTTP endpoints)
-    audio.py         # MicrophoneRecorder, WavWriter
+    audio.py         # AudioDevice, AudioRecorder, WavWriter
     asr.py           # LiveAsrSession (websocket + framing + watchdogs)
     translation.py   # TranslationSession (optional)
     ui/
@@ -162,19 +162,27 @@ class LiveAsrSession:
 `lectmate/audio.py`:
 
 ```python
-class MicrophoneRecorder:
+class AudioRecorder:
     def __init__(self, on_pcm: Callable[[bytes], None],
                  on_level: Callable[[float], None] | None = None,
-                 device: int | None = None): ...
+                 *, source: str = "mic",
+                 mic_device: AudioDevice | None = None,
+                 system_device: AudioDevice | None = None): ...
     def start(self, wav_path: str | None = None) -> None: ...
+    def pause(self) -> None: ...
+    def resume(self) -> None: ...
     def stop(self) -> None: ...
     @property
     def elapsed_ms(self) -> int: ...
 ```
 
+`source` is one of `("mic", "system", "both")`; `system` and `both` record the
+speaker's loopback endpoint and mix both streams to 16 kHz/mono/PCM16.
+
 `lectmate/asr.py` owns WebSocket, framing, offset, watchdogs, retry budget.
-`lectmate/audio.py` owns sounddevice + WAV header/write/backfill.
-`LiveAsrSession` may accept PCM from `MicrophoneRecorder` via `feed_pcm` (UI/controller wires them).
+`lectmate/audio.py` owns soundcard/WASAPI capture (microphone, system loopback, or a mix of
+both) plus WAV header/write/backfill.
+`LiveAsrSession` may accept PCM from `AudioRecorder` via `feed_pcm` (UI/controller wires them).
 
 ## UI goals
 
@@ -184,7 +192,8 @@ Pages:
 
 1. **Live**
    - Language selector, scene metadata selector, translation toggle + target language.
-   - Large elapsed clock, state badge, mic level bar.
+   - Audio source selector (microphone / system output loopback / both) with mic and speaker device pickers.
+   - Large elapsed clock, state badge, input level bar.
    - Transcript table/list: final sentences with timestamp range, partial sentence highlighted.
    - Buttons: Record, Pause/Resume, Stop; Clear; Export.
    - On stop: save WAV + transcript JSON under `Documents/LectMateDesktop/sessions/<ts>/`; enable “Summarize session”.
@@ -210,7 +219,7 @@ Status bar: main/audio/ASR server indicator, time offset, current request ids.
 - `pytest` for signer vectors, API form/header construction against a local mock HTTP server, ASR framing against a local fake websocket, model parsing.
 - Offscreen Qt smoke: `QT_QPA_PLATFORM=offscreen python -m pytest tests/test_ui_smoke.py`.
 - Manual/live probe: `python scripts/live_probe.py` hits time, prepare/upload/merge/progress/result with a generated WAV, ASR WS with synthetic PCM, summarize + status, keyword, ASR log. Not part of default pytest.
-- GUI smoke with a real microphone; if no device, verify Live page error handling and file/summary flows.
+- GUI smoke with a real audio endpoint (microphone or speaker loopback); if none, verify Live page error handling and file/summary flows.
 
 ## Risks
 
@@ -219,4 +228,4 @@ Status bar: main/audio/ASR server indicator, time offset, current request ids.
 - Progress endpoint returns `status` as string or int.
 - Summarize process returns 201 and initially no `summarizeDestMap`.
 - Keyword endpoint supports only en/es/pt/de and requires injected device fields.
-- `sounddevice` requires an input device; UI must degrade gracefully.
+- `soundcard` needs a WASAPI endpoint (microphone or speaker loopback); UI must degrade gracefully when none is available.

@@ -60,21 +60,23 @@ Equivalent manual invocation from the repo root:
 
 `.github/workflows/release.yml` builds and publishes the Windows x64 release on
 GitHub. It runs on a `v*` tag push or manually from the Actions tab
-(`workflow_dispatch`, input `version`, default `1.0.0`). The workflow:
+(`workflow_dispatch`, input `version`, default `1.0.1`). The workflow:
 
-1. verifies the release version is `MAJOR.MINOR.PATCH` and matches
+1. runs the full pytest suite;
+2. verifies the release version is `MAJOR.MINOR.PATCH` and matches
    `[project].version` in `pyproject.toml`;
-2. builds `dist\LectMate.exe` with PyInstaller;
-3. runs the packaged `--smoke` check;
-4. publishes `LectMate-<version>-windows-x64.exe` and `SHA256SUMS.txt` as a
-   GitHub Release with generated notes. Re-running the workflow re-uploads the
-   assets with `--clobber`.
+3. builds `dist\LectMate.exe` with PyInstaller;
+4. runs the packaged `--smoke` check (which also fails if the bundled soundcard
+   backend cannot import);
+5. publishes `LectMate-<version>-windows-x64.exe`, `LICENSE.txt` and
+   `SHA256SUMS.txt` as a GitHub Release with generated notes. Re-running the
+   workflow re-uploads the assets with `--clobber`.
 
 Publish a new version by bumping `pyproject.toml` and pushing a matching tag:
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
 Tags whose name does not match `pyproject.toml` fail the version gate.
@@ -88,7 +90,7 @@ app with no console window, and `upx=False` (UPX-compressed Qt DLLs are fragile
 and trigger antivirus false positives).
 
 At every launch the PyInstaller bootloader unpacks the interpreter, PySide6/Qt
-plugins, NumPy, sounddevice's PortAudio DLL, websockets, requests, certifi's CA
+plugins, NumPy, soundcard's cffi backend, websockets, requests, certifi's CA
 bundle, the Qt theme and the icon into a temporary `_MEIxxxxxx` directory, then
 starts `main.py`. That directory is removed when the process exits. This means:
 
@@ -119,12 +121,14 @@ source tree:
 or Qt side effects. Keep new read-only files in the spec's `datas` list at the
 same relative destination if runtime code resolves them via `resource_path()`.
 
-Runtime packages are collected with `collect_all()` for `sounddevice`,
-`_sounddevice_data`, `websockets`, `requests` and `certifi`, plus explicit
-`hiddenimports` and `collect_submodules()` for the websockets asyncio/sync APIs,
-Mutagen's format handlers, and `PySide6.QtMultimedia` (history playback). The
-PySide6/QtMultimedia hook pulls the Windows media backend/plugins. `tests`, `scripts`, `pytest`, and `_pytest` are
-excluded from the analysis.
+Runtime packages use `collect_data_files()` for `certifi`, `requests`, `websockets` and
+`soundcard`, explicit `hiddenimports` for the websockets asyncio/sync APIs and the
+`soundcard`/`cffi`/`_cffi_backend` backend, and `collect_submodules()` for Mutagen's
+format handlers; `PySide6.QtMultimedia` (history playback) is a hidden import. `soundcard`
+also ships its own PyInstaller hook through its `pyinstaller40` entry point; collecting its
+data explicitly in the spec keeps `mediafoundation.py.h` in the bundle even if that hook
+disappears. The PySide6/QtMultimedia hook pulls the Windows media backend/plugins.
+`tests`, `scripts`, `pytest`, and `_pytest` are excluded from the analysis.
 
 ## Icon regeneration
 
@@ -156,7 +160,8 @@ centre bar, and no text.
 PowerShell one-file check (the bootloader parent may not expose the window):
 
 ```powershell
-$p = Start-Process -FilePath .\dist\LectMate.exe -ArgumentList '--smoke' -PassThru -Wait
+$p = Start-Process -FilePath .\dist\LectMate.exe -ArgumentList '--smoke' -PassThru
+if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'smoke test timed out' }
 "exit=$($p.ExitCode)"
 
 $p = Start-Process -FilePath .\dist\LectMate.exe -ArgumentList '--lang zh_CN' -PassThru
@@ -165,7 +170,7 @@ Get-Process LectMate | ForEach-Object { $_.Refresh(); "pid=$($_.Id) title=[$($_.
 Get-Process LectMate | Stop-Process -Force
 ```
 
-For a visual check, confirm the dark amber/teal theme, the five pages, the app
+For a visual check, confirm the dark amber/teal theme, the six pages, the app
 icon in the title bar/taskbar, and that Settings shows both "Open config folder"
 and "Open sessions folder". The executable is windowed, so startup errors appear
 in a PyInstaller error dialog rather than stdout.
@@ -173,7 +178,7 @@ in a PyInstaller error dialog rather than stdout.
 ## Expected size caveat
 
 A one-file PySide6 build is large: Qt6 DLLs, Qt platform plugins, NumPy and the
-Python runtime dominate the payload. This checkout built to about 73 MB with
+Python runtime dominate the payload. This checkout built to about 79 MiB (82.8 MB) with
 PySide6 6.12.0 (including QtMultimedia), NumPy 2.x and Python 3.12.8; expect a roughly 60–100 MB
 executable depending on tool versions and bundled Qt translations. The one-file
 bootloader also compresses the archive, trading file size for launch time. UPX
@@ -185,8 +190,9 @@ is intentionally disabled, so sizes are larger than UPX-packed builds.
   above.
 - A missing-module dialog at launch: add the module's package to `hiddenimports`
   or `collect_all()` in `LectMate.spec`, then rebuild with `--clean`.
-- `sounddevice` fails to load PortAudio: verify `_sounddevice_data` remains in
-  the spec's collection list.
+- `soundcard` fails to load its WASAPI/cffi backend: verify `soundcard`, `cffi` and
+  `_cffi_backend` remain in the spec's `hiddenimports`, and do not exclude `soundcard`'s
+  PyInstaller hook.
 - History playback fails to decode: verify the QtMultimedia hook/plugins are in
   the bundle (`PySide6.QtMultimedia` in `hiddenimports`); WAV/MP3 are best tested.
 - HTTPS certificate errors: verify `certifi` is collected and its `cacert.pem`

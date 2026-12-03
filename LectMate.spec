@@ -4,12 +4,13 @@
 Build from the repository root with ``build.ps1`` (or ``pyinstaller --clean
 --noconfirm LectMate.spec``).  The executable is windowed, ships its Qt theme
 and icon at the same relative paths used by a source checkout, and bundles the
-runtime data required by sounddevice, websockets, requests and certifi.
+runtime data required by soundcard (via its bundled cffi backend), websockets,
+requests and certifi.
 """
 
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH)
 
@@ -19,8 +20,9 @@ datas = [
 ]
 binaries = []
 hiddenimports = [
-    "sounddevice",
-    "_sounddevice_data",
+    "soundcard",
+    "cffi",
+    "_cffi_backend",
     "websockets",
     "websockets.asyncio",
     "websockets.asyncio.client",
@@ -34,12 +36,10 @@ hiddenimports = [
 ]
 hiddenimports += collect_submodules("mutagen")
 
-# PortAudio ships as binaries inside _sounddevice_data; collect_all() keeps the
-# package data and the platform DLLs together.
-package_datas, package_binaries, package_hiddenimports = collect_all("_sounddevice_data")
-datas += package_datas
-binaries += package_binaries
-hiddenimports += package_hiddenimports
+# soundcard ships a PyInstaller hook through its ``pyinstaller40`` entry point,
+# but collect its data explicitly as well: mediafoundation loads its .py.h
+# declarations at import time, so a missing data file must fail the build.
+datas += collect_data_files("soundcard")
 
 # certifi needs its CA bundle on disk.  requests/websockets only contribute
 # metadata and type markers; their runtime modules are imported normally.

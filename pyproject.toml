@@ -1,13 +1,13 @@
 [project]
 name = "lectmate-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "PySide6 ASR and summary client for the LectMate/ClassTranslate endpoints"
 requires-python = ">=3.12"
 dependencies = [
   "PySide6>=6.8",
   "requests>=2.32",
   "websockets>=13",
-  "sounddevice>=0.5",
+  "soundcard>=0.4.6",
   "numpy>=2.0",
   "mutagen>=1.47",
 ]
